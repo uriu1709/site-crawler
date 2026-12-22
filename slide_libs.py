@@ -10,7 +10,7 @@ slide_libs.py
 import re
 from urllib.parse import urljoin
 
-from crawler_common import iter_tags
+from crawler_common import iter_elements, iter_tags
 
 # ========================================
 # 検出対象ライブラリ定義
@@ -151,11 +151,9 @@ def detect_slide_libs(html, page_url, session, timeout_sec, version_cache):
             pass  # 壊れたURL
 
     # インライン <script> の内容を結合（src 属性のないものだけ）
-    # \s+src\s*= で実際の src 属性のみを除外条件にする（id="src-..." 等の
-    # 単語 src を含む他属性での誤除外を防ぐ）。
     inline_js = '\n'.join(
-        re.findall(r'<script(?![^>]*\s+src\s*=)[^>]*>(.*?)</script>', html, re.I | re.DOTALL)
-    )
+        inner for tag, inner in iter_elements(html, 'script')
+        if not any('src' in attrs for attrs in iter_tags(tag, 'script')))
 
     results = []
     for lib in SLIDE_LIBS:

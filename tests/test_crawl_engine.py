@@ -186,10 +186,10 @@ def test_results_are_saved_when_unexpected_error_occurs(site, monkeypatch):
     site.pages.update({'/': '<a href="/a/">a</a>', '/a/': 'A'})
     original = ce.extract_links
 
-    def fail_on_second(html, url, domain):
+    def fail_on_second(html, url, *args):
         if url.endswith('/a/'):
             raise RuntimeError('boom')
-        return original(html, url, domain)
+        return original(html, url, *args)
 
     monkeypatch.setattr(ce, 'extract_links', fail_on_second)
     assert paths(site, site.run()) == ['/', '/a/']
@@ -208,6 +208,67 @@ def test_stop_is_immediate_and_keeps_results(site):
     rows = site.run(stop=stop, log_fn=log, delay_sec=30)
     assert paths(site, rows) == ['/']
     assert time.monotonic() - started < 5
+
+
+def test_query_is_ignored_by_default_and_kept_on_request(site):
+    site.pages.update({
+        '/': '<a href="/i.php?id=1">1</a><a href="/i.php?id=2&utm_source=x">2</a>',
+        '/i.php': 'X', '/i.php?id=1': '<title>1</title>', '/i.php?id=2': '<title>2</title>',
+    })
+    assert paths(site, site.run()) == ['/', '/i.php']
+    assert paths(site, site.run(keep_query=True)) == ['/', '/i.php?id=1', '/i.php?id=2']
+
+
+def test_filters_apply_to_query_urls(site):
+    site.pages.update({
+        '/': '<a href="/l/?page=2">p</a><a href="/news/?id=1">1</a><a href="/news/?id=2">2</a>',
+        '/l/?page=2': 'P', '/news/?id=1': 'N', '/news/?id=2': 'N',
+    })
+    rows = site.run(keep_query=True, skip_pagination=True, collapse_dirs=['/news/'])
+    assert paths(site, rows) == ['/', '/news/?id=1']
+
+
+def test_basic_auth_works_without_leaking_password(site, tmp_path):
+    seen = []
+
+    def top(handler):
+        seen.append(handler.headers.get('Authorization'))
+        if not seen[-1]:
+            return 401, {}, ''
+        return '<title>T</title><a href="/a/">a</a>'
+
+    site.pages.update({'/': top, '/a/': 'A'})
+    rows = site.run(start_url=f'http://user:s3cret@127.0.0.1:{site.port}/')
+    assert paths(site, rows) == ['/', '/a/']
+    assert seen == ['Basic dXNlcjpzM2NyZXQ=']
+    for folder, _dirs, files in os.walk(tmp_path):
+        for name in files:
+            with open(os.path.join(folder, name), encoding='utf-8') as f:
+                assert 's3cret' not in f.read()
+
+
+def test_formula_in_title_is_neutralized(site):
+    site.pages['/'] = '<title>=HYPERLINK("http://evil")</title><h1>普通</h1>'
+    row = site.run()[0]
+    assert row['title'] == row['seg0'] == '\'=HYPERLINK("http://evil")'
+    assert row['h1'] == '普通'
+
+
+def test_huge_page_is_truncated(site, monkeypatch):
+    monkeypatch.setattr('crawler_common.MAX_BODY_BYTES', 1000)
+    site.pages.update({'/': '<title>T</title><a href="/a/">a</a>' + 'x' * 5000 + '<a href="/b/">b</a>', '/a/': 'A'})
+    assert paths(site, site.run()) == ['/', '/a/']
+
+
+def test_progress_is_reported(site):
+    site.pages.update({'/': '<a href="/a/">a</a>', '/a/': 'A'})
+    progress = []
+
+    def runner(config, log, done, stop):
+        ce.run_crawler(config, log, done, stop, lambda *p: progress.append(p))
+
+    site.run(runner=runner)
+    assert progress[0] == (0, 1) and progress[-1] == (2, 0)
 
 
 def test_checker_ignores_commented_out_library(site):

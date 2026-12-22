@@ -17,6 +17,7 @@ import subprocess
 from datetime import datetime
 import requests
 from requests.adapters import HTTPAdapter
+from requests.auth import HTTPBasicAuth
 from urllib.parse import unquote, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 from html import unescape
@@ -24,6 +25,15 @@ from html import unescape
 # robots.txt の User-agent 判定に使う名前と、送信する User-Agent
 BOT_NAME = 'SiteCrawlerBot'
 USER_AGENT = f'{BOT_NAME}/1.0 (+https://github.com/uriu1709/site-crawler)'
+
+# 1ページとして読み込む上限。巨大な応答でメモリを使い切らないようにする
+MAX_BODY_BYTES = 5 * 1024 * 1024
+
+# ページの内容に影響しない計測・セッション用のクエリ項目。
+# クエリを区別する設定でも取り除き、同じページの重複取得を防ぐ
+_IGNORED_QUERY_RE = re.compile(
+    r'(utm_\w+|gclid|gbraid|wbraid|fbclid|yclid|msclkid|_ga|_gl|mc_cid|mc_eid'
+    r'|phpsessid|jsessionid|replytocom)$', re.IGNORECASE)
 
 # ========================================
 # スキップする拡張子
@@ -81,7 +91,27 @@ def setup_run_logging(prefix, gui_log):
 # ========================================
 # URL 正規化・判定
 # ========================================
-def normalize_url(url):
+def normalize_query(query):
+    """計測用の項目を除き、項目名の順に並べる（同名の項目の順序は保つ）"""
+    items = [q for q in query.split('&') if q and not _IGNORED_QUERY_RE.match(q.split('=')[0])]
+    return '&'.join(sorted(items, key=lambda q: q.split('=')[0]))
+
+
+def split_credentials(url):
+    """URL から Basic 認証の情報を切り離し、(URL, (ユーザー名, パスワード) または None) を返す"""
+    parsed = urlparse(url)
+    userinfo, at, host = parsed.netloc.rpartition('@')
+    if not at:
+        return url, None
+    user, _, password = userinfo.partition(':')
+    return parsed._replace(netloc=host).geturl(), (unquote(user), unquote(password))
+
+
+def normalize_url(url, keep_query=False):
+    """同じページを指すURLを1つの表記に揃える。
+
+    クエリは既定では取り除く。keep_query=True なら計測用の項目だけを除いて残す。
+    """
     parsed = urlparse(url)
     path = parsed.path
     if not path:
@@ -94,14 +124,14 @@ def normalize_url(url):
         filename = path.split('/')[-1]
         if filename and '.' not in filename and not path.endswith('/'):
             path = path + '/'
-    # ホスト名は大文字小文字を区別しないため小文字に、既定ポートは省略に統一する
-    # （ユーザー名・パスワードは区別されるのでそのまま残す）
-    userinfo, at, host = parsed.netloc.rpartition('@')
-    host = host.lower()
+    # ホスト名は小文字に、既定ポートは省略に統一する。
+    # 認証情報（user:pass@）はCSVやログに残さないよう取り除く
+    host = parsed.netloc.rpartition('@')[2].lower()
     default_port = {'http': ':80', 'https': ':443'}.get(parsed.scheme)
     if default_port and host.endswith(default_port):
         host = host[:-len(default_port)]
-    return parsed._replace(netloc=userinfo + at + host, path=path, query='', fragment='').geturl()
+    query = normalize_query(parsed.query) if keep_query else ''
+    return parsed._replace(netloc=host, path=path, query=query, fragment='').geturl()
 
 
 def is_skip_url(url):
@@ -176,6 +206,40 @@ class _SSLAdapter(HTTPAdapter):
         return super().proxy_manager_for(proxy, **proxy_kwargs)
 
 
+class SiteAuth(HTTPBasicAuth):
+    """対象サイトにだけ Basic 認証を送る（CDN など他のホストへパスワードを漏らさない）"""
+    def __init__(self, start_url, credentials):
+        super().__init__(*credentials)
+        self._site = urlparse(normalize_url(start_url))
+
+    def __call__(self, request):
+        target = urlparse(normalize_url(request.url))
+        # https で始めた場合は、暗号化されない http には送らない
+        if target.netloc == self._site.netloc and (self._site.scheme, target.scheme) != ('https', 'http'):
+            return super().__call__(request)
+        return request
+
+
+def limited_get(session, url, timeout_sec, html_only=True, **kwargs):
+    """本文を MAX_BODY_BYTES までに制限して GET する。
+
+    html_only=True なら、HTML 以外の本文（動画・圧縮ファイル等）は読み込まない。
+    """
+    resp = session.get(url, timeout=timeout_sec, stream=True, **kwargs)
+    try:
+        body = bytearray()
+        if not html_only or is_html_response(resp):
+            for chunk in resp.iter_content(chunk_size=65536):
+                body += chunk
+                if len(body) >= MAX_BODY_BYTES:
+                    break
+        resp._content = bytes(body[:MAX_BODY_BYTES])
+        resp._content_consumed = True
+    finally:
+        resp.close()
+    return resp
+
+
 # ========================================
 # robots.txt
 # ========================================
@@ -185,7 +249,7 @@ def load_robots(session, base_url, timeout_sec, log_fn):
     robots_url = base_url.rstrip('/') + '/robots.txt'
     rp.set_url(robots_url)
     try:
-        resp = session.get(robots_url, timeout=timeout_sec)
+        resp = limited_get(session, robots_url, timeout_sec, html_only=False)
         if resp.status_code in (401, 403):
             log_fn(f'robots.txt: HTTP {resp.status_code} — 全URLが禁止として扱われます')
             rp.disallow_all = True
@@ -242,14 +306,58 @@ def decode_html(resp):
 
 
 def strip_comments(html):
-    """HTMLコメントを取り除く（<script> の中身には触れない）"""
-    return re.sub(r'(<script\b.*?</script\s*>)|<!--.*?-->',
-                  lambda m: m.group(1) or '', html, flags=re.IGNORECASE | re.DOTALL)
+    """HTMLコメントを取り除く（<script> の中身には触れない）。
+
+    閉じ忘れが大量にあるHTMLでも処理時間が膨らまないよう、先頭から1回だけ走査する。
+    """
+    out = []
+    pos = 0
+    while True:
+        m = re.compile(r'<!--|<script(?=[\s/>])', re.IGNORECASE).search(html, pos)
+        if not m:
+            break
+        if m.group() == '<!--':
+            end = html.find('-->', m.start() + 2)
+            if end < 0:
+                break
+            out.append(html[pos:m.start()])
+            pos = end + 3
+        else:
+            close = re.compile(r'</script\s*>', re.IGNORECASE).search(html, m.end())
+            if not close:
+                break
+            out.append(html[pos:close.end()])
+            pos = close.end()
+    out.append(html[pos:])
+    return ''.join(out)
+
+
+def iter_elements(html, name):
+    """指定した名前の要素を順に探し、(開始タグ, 中身) を返す"""
+    opening = re.compile(rf'<{name}(?=[\s/>])[^<>]*>', re.IGNORECASE)
+    closing = re.compile(rf'</{name}\s*>', re.IGNORECASE)
+    pos = 0
+    while True:
+        start = opening.search(html, pos)
+        end = start and closing.search(html, start.end())
+        if not end:
+            return
+        yield start.group(), html[start.end():end.start()]
+        pos = end.end()
 
 
 # 属性1つ分。クォートあり（" / '）・なしの両方に対応する
 _ATTR_RE = re.compile(
     r"""[\s/"']*([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"'][^\s>]*)))?""")
+
+
+def _unescape_attr(value):
+    """属性値の文字参照を戻す。
+
+    ?a=1&region=2 の &reg のように、; のない名前は文字参照とみなさない。
+    """
+    return re.sub(r'&(?:#\d+;?|#x[0-9a-f]+;?|[a-z][a-z0-9]*;)',
+                  lambda m: unescape(m.group()), value, flags=re.IGNORECASE)
 
 
 def iter_tags(html, name):
@@ -266,14 +374,15 @@ def iter_tags(html, name):
             if not m:
                 break
             value = m.group(2) or m.group(3) or m.group(4) or ''
-            attrs.setdefault(m.group(1).lower(), unescape(value).strip())
+            attrs.setdefault(m.group(1).lower(), _unescape_attr(value).strip())
             pos = m.end()
         yield attrs
 
 
 def extract_title(html):
-    m = re.search(r'<title[^>]*>(.*?)</title>', html, re.IGNORECASE | re.DOTALL)
-    return ' '.join(unescape(m.group(1)).split()) if m else ''
+    for _tag, inner in iter_elements(html, 'title'):
+        return ' '.join(unescape(inner).split())
+    return ''
 
 
 def extract_description(html):
@@ -284,11 +393,9 @@ def extract_description(html):
 
 
 def extract_h1s(html):
-    matches = re.findall(r'<h1[^>]*>(.*?)</h1>', html, re.IGNORECASE | re.DOTALL)
     cleaned = []
-    for m in matches:
-        text = re.sub(r'<[^>]+>', '', m).strip()
-        text = unescape(re.sub(r'\s+', ' ', text))
+    for _tag, inner in iter_elements(html, 'h1'):
+        text = ' '.join(unescape(re.sub(r'<[^<>]+>', '', inner)).split())
         if text:
             cleaned.append(text)
     return cleaned
@@ -305,7 +412,7 @@ def get_link_base(html, page_url):
     return page_url
 
 
-def extract_links(html, current_url, base_domain):
+def extract_links(html, current_url, base_domain, keep_query=False):
     links = set()
     link_base = get_link_base(html, current_url)
     for attrs in iter_tags(html, 'a'):
@@ -313,7 +420,7 @@ def extract_links(html, current_url, base_domain):
         if not href or href.startswith(('#', 'javascript:', 'mailto:', 'tel:')):
             continue
         try:
-            abs_url = normalize_url(urljoin(link_base, href))
+            abs_url = normalize_url(urljoin(link_base, href), keep_query)
             parsed = urlparse(abs_url)
         except ValueError:
             continue  # http://[ のような壊れたURL
@@ -338,7 +445,7 @@ def detect_js_includes(html):
 
 
 def fetch_js_includes(session, html, current_url, base_domain, timeout_sec, delay_sec, cache, log_fn,
-                      is_allowed=None, stop_event=None):
+                      is_allowed=None, stop_event=None, keep_query=False):
     """JSインクルードファイルを取得し、追加リンクを抽出して返す。
 
     cache には取得したHTMLを入れる。相対リンクは読み込み元ページを基準に
@@ -364,14 +471,14 @@ def fetch_js_includes(session, html, current_url, base_domain, timeout_sec, dela
             if stop_event is not None and stop_event.is_set():
                 break
             cache[abs_url] = _fetch_include(session, abs_url, path, current_url, timeout_sec, log_fn)
-        extra_links |= extract_links(cache[abs_url], link_base, base_domain)
+        extra_links |= extract_links(cache[abs_url], link_base, base_domain, keep_query)
     return extra_links
 
 
 def _fetch_include(session, abs_url, path, current_url, timeout_sec, log_fn):
     """インクルードファイルのHTMLを返す。使えない場合は空文字。"""
     try:
-        resp = session.get(abs_url, timeout=timeout_sec,
+        resp = limited_get(session, abs_url, timeout_sec,
                            headers={'X-Requested-With': 'XMLHttpRequest',
                                     'Referer': current_url})
         # リダイレクトで元ページに戻された場合は使わない
@@ -402,7 +509,7 @@ def fetch_with_retry(session, url, timeout_sec, retry_count, retry_delay_sec, lo
         if stop_event is not None and stop_event.is_set():
             return None, 'STOPPED'
         try:
-            resp = session.get(url, timeout=timeout_sec, allow_redirects=True)
+            resp = limited_get(session, url, timeout_sec)
             # 429/503 は Retry-After ヘッダがあれば従い、なければ指数バックオフ
             if resp.status_code in (429, 503):
                 ra = resp.headers.get('Retry-After')

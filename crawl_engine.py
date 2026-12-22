@@ -22,6 +22,7 @@ import requests
 from crawler_common import (
     BOT_NAME,
     USER_AGENT,
+    SiteAuth,
     _SSLAdapter,
     decode_html,
     extract_description,
@@ -37,6 +38,7 @@ from crawler_common import (
     normalize_url,
     path_in_dirs,
     setup_run_logging,
+    split_credentials,
     strip_comments,
     url_path,
     wait,
@@ -79,15 +81,17 @@ def check_config(config):
 # ========================================
 # 巡回ループ
 # ========================================
-def crawl_site(config, session, log_fn, stop_event, on_page):
+def crawl_site(config, session, log_fn, stop_event, on_page, on_progress=None):
     """開始URLから同一ドメインを幅優先で巡回し、1ページごとに on_page(Page) を呼ぶ。
 
+    on_progress(取得ページ数, 残りのURL数) を渡すと、進み具合を随時通知する。
     同時接続は意図的に1本に制限している。並列化するとサーバ負荷が
     delay 設定を簡単に突破するため。
 
     戻り値: {'fetched': 取得ページ数, 'filter': 除外件数, 'collapse': まとめ件数}
     """
-    start_url       = normalize_url(config['start_url'])
+    keep_query      = config.get('keep_query', False)
+    start_url       = normalize_url(config['start_url'], keep_query)
     max_pages       = config['max_pages']
     timeout_sec     = config['timeout_sec']
     exclude_dirs    = config.get('exclude_dirs', [])
@@ -109,6 +113,8 @@ def crawl_site(config, session, log_fn, stop_event, on_page):
         log_fn('WordPress投稿自動まとめ: ON')
     if skip_pagination:
         log_fn('ページネーションスキップ: ON')
+    if keep_query:
+        log_fn('クエリ（?以降）の違いを区別: ON')
     log_fn('-' * 60)
 
     def setup_robots(parsed):
@@ -132,13 +138,16 @@ def crawl_site(config, session, log_fn, stop_event, on_page):
         """除外ディレクトリ・ページネーション"""
         if path_in_dirs(url, exclude_dirs):
             return True
-        return skip_pagination and bool(re.search(r'/page/\d+(/|$)', url_path(url)))
+        if not skip_pagination:
+            return False
+        return bool(re.search(r'/page/\d+(/|$)', url_path(url))
+                    or re.search(r'(^|&)paged?=\d+(&|$)', urlparse(url).query))
 
     def collapse_group(url):
         """「まとめ」の対象ならグループ名を、対象外なら None を返す"""
         path = url_path(url)
         for d in collapse_dirs:
-            if path_in_dirs(url, [d]) and path.rstrip('/') != d.rstrip('/'):
+            if path_in_dirs(url, [d]) and (path.rstrip('/') != d.rstrip('/') or urlparse(url).query):
                 return f'manual:{d}'
         if wp_auto_detect:
             m = re.search(r'/\d{4}/\d{2}/', path)
@@ -154,6 +163,8 @@ def crawl_site(config, session, log_fn, stop_event, on_page):
     stats = {'fetched': 0, 'filter': 0, 'collapse': 0}
 
     while queue and stats['fetched'] < max_pages:
+        if on_progress:
+            on_progress(stats['fetched'], len(queue))
         if stop_event.is_set():
             break
 
@@ -191,7 +202,7 @@ def crawl_site(config, session, log_fn, stop_event, on_page):
             wait(delay, stop_event)
             continue
 
-        final_url = normalize_url(resp.url)
+        final_url = normalize_url(resp.url, keep_query)
         if final_url != url:
             if final_url in visited:
                 log_fn(f'       SKIP:リダイレクト先処理済 {url} → {final_url}')
@@ -234,9 +245,9 @@ def crawl_site(config, session, log_fn, stop_event, on_page):
         html = strip_comments(decode_html(resp))
         on_page(Page(count, final_url, 200, html, is_representative=bool(group)))
 
-        links = extract_links(html, final_url, base_domain)
+        links = extract_links(html, final_url, base_domain, keep_query)
         links |= fetch_js_includes(session, html, final_url, base_domain, timeout_sec,
-                                   delay, include_cache, log_fn, is_allowed, stop_event)
+                                   delay, include_cache, log_fn, is_allowed, stop_event, keep_query)
         for link in sorted(links):
             # https のサイト内に残る http リンクは https に揃える（同じページの二重取得を防ぐ）
             if site.scheme == 'https' and link.startswith('http://'):
@@ -250,6 +261,8 @@ def crawl_site(config, session, log_fn, stop_event, on_page):
 
         wait(delay, stop_event)
 
+    if on_progress:
+        on_progress(stats['fetched'], len(queue))
     if stop_event.is_set():
         log_fn('\n⛔ 中断されました（ここまでの結果を保存します）')
     elif queue:
@@ -269,6 +282,17 @@ def check_csv_writable(path):
         os.remove(path)
 
 
+def _safe_cell(value):
+    """Excel が数式として実行しうる文字で始まる値の先頭に ' を付ける。
+
+    title 等は巡回先のサイトが自由に決められるため、CSVを開いただけで
+    数式が動くこと（CSVインジェクション）を防ぐ。
+    """
+    if isinstance(value, str) and value.startswith(('=', '+', '-', '@')):
+        return "'" + value
+    return value
+
+
 def write_csv(path, fieldnames, rows, log_fn):
     """CSV を書き出し、実際の保存先を返す。
 
@@ -283,7 +307,7 @@ def write_csv(path, fieldnames, rows, log_fn):
             with open(target, 'w', newline='', encoding='utf-8-sig') as f:
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
                 writer.writeheader()
-                writer.writerows(rows)
+                writer.writerows({k: _safe_cell(v) for k, v in row.items()} for row in rows)
             return target
         except OSError as e:
             if i == len(candidates) - 1:
@@ -312,7 +336,7 @@ def _log_traceback(log_fn):
         log_fn('  ' + line)
 
 
-def _run(prefix, config, log_fn, done_fn, stop_event, make_on_page, to_csv, summarize):
+def _run(prefix, config, log_fn, done_fn, stop_event, progress_fn, make_on_page, to_csv, summarize):
     """ログ設定・例外処理・CSV保存・後始末を担う共通の実行処理。
 
     巡回中に予期しない例外が出ても、それまでの結果は必ず保存する。
@@ -335,9 +359,14 @@ def _run(prefix, config, log_fn, done_fn, stop_event, make_on_page, to_csv, summ
         with requests.Session() as session:
             session.headers.update({'User-Agent': USER_AGENT})
             session.mount('https://', _SSLAdapter())
+            # URL の認証情報（user:pass@）は切り離し、対象サイトへの送信にだけ使う
+            start_url, credentials = split_credentials(config['start_url'])
+            config = {**config, 'start_url': start_url}
+            if credentials:
+                session.auth = SiteAuth(start_url, credentials)
             try:
                 stats = crawl_site(config, session, log_fn, stop_event,
-                                   make_on_page(results, session, log_fn))
+                                   make_on_page(results, session, log_fn), progress_fn)
             except Exception:
                 _log_traceback(log_fn)
                 if not results:
@@ -359,7 +388,7 @@ def _run(prefix, config, log_fn, done_fn, stop_event, make_on_page, to_csv, summ
         done_fn(saved)
 
 
-def run_crawler(config, log_fn, done_fn, stop_event):
+def run_crawler(config, log_fn, done_fn, stop_event, progress_fn=None):
     """サイトクローラー: 各ページの title / description / h1 を CSV に出力する。"""
     def make_on_page(results, session, log):
         def on_page(page):
@@ -381,10 +410,10 @@ def run_crawler(config, log_fn, done_fn, stop_event):
         if stats['collapse']:
             log(f'   まとめでスキップ: {stats["collapse"]}件')
 
-    _run('crawl', config, log_fn, done_fn, stop_event, make_on_page, crawl_rows, summarize)
+    _run('crawl', config, log_fn, done_fn, stop_event, progress_fn, make_on_page, crawl_rows, summarize)
 
 
-def run_checker(config, log_fn, done_fn, stop_event):
+def run_checker(config, log_fn, done_fn, stop_event, progress_fn=None):
     """スライドライブラリチェッカー: 検出したライブラリを CSV に出力する。"""
     def make_on_page(results, session, log):
         version_cache = {}  # JS/CSS ファイルのバージョンキャッシュ（URL → バージョン文字列）
@@ -422,4 +451,4 @@ def run_checker(config, log_fn, done_fn, stop_event):
         if not results:
             log('   スライドライブラリ: 検出なし')
 
-    _run('slidecheck', config, log_fn, done_fn, stop_event, make_on_page, to_csv, summarize)
+    _run('slidecheck', config, log_fn, done_fn, stop_event, progress_fn, make_on_page, to_csv, summarize)

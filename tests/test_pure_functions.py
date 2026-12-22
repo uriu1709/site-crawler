@@ -223,6 +223,9 @@ class _FakeResp:
         self.status_code = status_code
         self.headers = {}
 
+    def close(self):
+        pass
+
 
 def test_fetch_with_retry_single_attempt_success():
     """retry_count=1 で1回呼ばれ、成功レスポンスを返す。"""
@@ -405,8 +408,57 @@ def test_extract_links_variations(html, expected):
     assert cc.extract_links(html, 'https://example.com/', 'example.com') == expected
 
 
-def test_normalize_url_keeps_userinfo_case():
-    assert cc.normalize_url('https://User:Pass@Example.com/a') == 'https://User:Pass@example.com/a/'
+def test_credentials_are_removed_from_urls():
+    assert cc.normalize_url('https://User:Pass@Example.com/a') == 'https://example.com/a/'
+    assert cc.split_credentials('https://u:p%40ss@example.com/a') == ('https://example.com/a', ('u', 'p@ss'))
+    assert cc.split_credentials('https://example.com/a') == ('https://example.com/a', None)
+
+
+@pytest.mark.parametrize('url, sent', [
+    ('https://example.com/x', True),
+    ('https://cdn.example.net/swiper.js', False),  # 他ホストには送らない
+    ('http://example.com/x', False),               # 平文では送らない
+])
+def test_site_auth_is_limited_to_site(url, sent):
+    import requests
+    auth = cc.SiteAuth('https://example.com/', ('u', 'p'))
+    req = requests.Request('GET', url, auth=auth).prepare()
+    assert ('Authorization' in req.headers) is sent
+
+
+@pytest.mark.parametrize('url, expected', [
+    ('https://e.com/p.php?id=2&a=1', 'https://e.com/p.php?a=1&id=2'),
+    ('https://e.com/?utm_source=x&id=1&gclid=z#top', 'https://e.com/?id=1'),
+    ('https://e.com/?a[]=2&a[]=1', 'https://e.com/?a[]=2&a[]=1'),
+    ('https://e.com/?fbclid=z', 'https://e.com/'),
+])
+def test_normalize_url_keep_query(url, expected):
+    assert cc.normalize_url(url, keep_query=True) == expected
+
+
+def test_query_name_is_not_mistaken_for_entity():
+    html = '<a href="?a=1&region=2&amp;copy=3">x</a>'
+    assert cc.extract_links(html, 'https://e.com/', 'e.com', keep_query=True) == {
+        'https://e.com/?a=1&copy=3&region=2'}
+
+
+@pytest.mark.parametrize('html', [
+    '<!--' * 100000, '<title' * 100000, '<title>' * 100000, '<h1>' * 100000,
+    '<h1>' + '<' * 400000 + '</h1>', '<script>' * 100000, '<script' + ' ' * 400000 + '>',
+    '<a ' * 100000, '<a href="' * 50000,
+])
+def test_hostile_html_is_parsed_quickly(html):
+    """閉じ忘れを大量に並べたページで処理が固まらない（修正前は数分以上かかる）。"""
+    import time
+    started = time.monotonic()
+    stripped = cc.strip_comments(html)
+    cc.extract_title(stripped)
+    cc.extract_description(stripped)
+    cc.extract_h1s(stripped)
+    cc.extract_links(stripped, 'https://e.com/', 'e.com')
+    cc.detect_js_includes(stripped)
+    sl.detect_slide_libs(stripped, 'https://e.com/', None, 1, {})
+    assert time.monotonic() - started < 5
 
 
 def test_extract_description_with_gt_sign():
