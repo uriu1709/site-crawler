@@ -1,0 +1,2 @@
+# cmd.exe は LF 改行のバッチファイルを正しく読めないことがあるため CRLF に固定
+*.bat text eol=crlf

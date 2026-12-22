@@ -7,310 +7,13 @@ tkinterでURL・各種設定を入力し、クロール結果をCSV出力
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext, messagebox
 import threading
-import requests
-import csv
 import json
-import re
 import sys
-import time
 import os
 import traceback
-from urllib.parse import urlparse
-from collections import deque
 
-from crawler_common import (
-    get_app_dir,
-    setup_run_logging,
-    normalize_url,
-    _SSLAdapter,
-    load_robots,
-    extract_title,
-    extract_description,
-    extract_h1s,
-    extract_links,
-    fetch_js_includes,
-    get_path_segments,
-    fetch_with_retry,
-    open_path,
-)
-
-
-# ========================================
-# クローラー本体
-# ========================================
-def run_crawler(config, log_fn, done_fn, stop_event):
-    """クローラーのGUIエントリ。ログ設定・例外処理・後始末を担い、本体は _crawl に委譲する。
-
-    本体で予期しない例外が出ても、ログファイルを確実に閉じ done_fn を必ず呼ぶことで
-    GUIのボタン状態が復帰し、エラー内容もログに残るようにする。ログ初期化
-    （logs/ 作成・ログファイル open）自体の失敗も try 内で捕捉する。
-    """
-    log_file = None
-    result_csv = None
-    try:
-        log_fn, log_file, log_path = setup_run_logging('crawl', log_fn)
-        result_csv = _crawl(config, log_fn, log_path, stop_event)
-    except PermissionError as e:
-        log_fn('=' * 60)
-        log_fn('❌ CSVファイルに書き込めません。ファイルが他のプログラム（Excel等）で開かれている可能性があります:')
-        log_fn(f'  {e}')
-    except Exception:
-        log_fn('=' * 60)
-        log_fn('❌ 予期しないエラーで中断しました:')
-        for line in traceback.format_exc().rstrip().splitlines():
-            log_fn('  ' + line)
-    finally:
-        if log_file is not None:
-            log_file.close()
-        done_fn(result_csv)
-
-
-def _crawl(config, log_fn, log_path, stop_event):
-    """
-    クローラー本体。別スレッドで実行。出力CSVのパスを返す。
-    config: dict, log_fn: ログ出力コールバック, log_path: ログファイルパス, stop_event: threading.Event
-    """
-    start_url       = normalize_url(config['start_url'])
-    output_csv      = config['output_csv']
-    max_pages       = config['max_pages']
-    delay_sec       = config['delay_sec']
-    timeout_sec     = config['timeout_sec']
-    retry_count     = config['retry_count']
-    retry_delay_sec = config['retry_delay_sec']
-    respect_robots  = config['respect_robots']
-    exclude_dirs    = config.get('exclude_dirs', [])
-    collapse_dirs   = config.get('collapse_dirs', [])
-    wp_auto_detect  = config.get('wp_auto_detect', False)
-    skip_pagination = config.get('skip_pagination', False)
-
-    parsed      = urlparse(start_url)
-    base_domain = parsed.netloc
-    base_url    = f'{parsed.scheme}://{parsed.netloc}'
-
-    log_fn(f'クロール開始: {start_url}')
-    log_fn(f'ドメイン: {base_domain} / 最大ページ数: {max_pages}')
-    log_fn(f'リトライ: {retry_count}回 / 待機: {retry_delay_sec}秒')
-    if exclude_dirs:
-        log_fn(f'除外ディレクトリ: {", ".join(exclude_dirs)}')
-    if collapse_dirs:
-        log_fn(f'まとめるディレクトリ: {", ".join(collapse_dirs)}')
-    if wp_auto_detect:
-        log_fn('WordPress投稿自動まとめ: ON')
-    if skip_pagination:
-        log_fn('ページネーションスキップ: ON')
-    log_fn('-' * 60)
-
-    # 注意: 同時接続は意図的に1本に制限している。
-    # 並列化するとサーバ負荷が delay 設定を簡単に突破するため、
-    # 高速化したい場合は delay を下げるのではなく対象サイトの管理者に確認のこと。
-    session = requests.Session()
-    session.headers.update({'User-Agent': 'SiteCrawlerBot/1.0 (+https://github.com/uriu1709/site-crawler)'})
-    session.mount('https://', _SSLAdapter())
-
-    rp = load_robots(session, base_url, timeout_sec, log_fn) if respect_robots else None
-
-    # robots.txt の Crawl-delay が設定値より大きければ優先する
-    effective_delay = delay_sec
-    if rp:
-        try:
-            crawl_delay = rp.crawl_delay('*')
-            if crawl_delay and float(crawl_delay) > delay_sec:
-                effective_delay = float(crawl_delay)
-                log_fn(f'robots.txt の Crawl-delay={crawl_delay}秒を採用（設定値 {delay_sec}秒より優先）')
-        except Exception:
-            pass
-
-    visited = set()
-    queue   = deque([start_url])
-    queued  = {start_url}  # キューに追加済みURLのセット（O(1)重複チェック用）
-    results = []
-    js_include_cache = {}  # JSインクルードファイルのキャッシュ
-
-    # --- フィルタ用ヘルパー ---
-    collapse_seen = set()       # まとめ済みグループ
-    skip_counts = {'filter': 0, 'collapse': 0}  # スキップカウンター
-
-    def is_filtered_url(url):
-        """除外ディレクトリ・ページネーションの静的フィルタ"""
-        path = urlparse(url).path
-        for d in exclude_dirs:
-            if path.startswith(d):
-                return True
-        if skip_pagination and re.search(r'/page/\d+(/|$)', path):
-            return True
-        return False
-
-    def check_collapse(url):
-        """
-        まとめ対象か判定（状態あり）。
-        戻り値: (skip: bool, is_representative: bool)
-        """
-        path = urlparse(url).path
-        group = None
-        # 手動指定ディレクトリ
-        for d in collapse_dirs:
-            if path.startswith(d) and path.rstrip('/') != d.rstrip('/'):
-                group = f'manual:{d}'
-                break
-        # WordPress日付パーマリンク自動検出
-        if group is None and wp_auto_detect:
-            m = re.search(r'/\d{4}/\d{2}/', path)
-            if m:
-                prefix = path[:m.start()] + '/' if m.start() > 0 else '/'
-                group = f'wp:{prefix}'
-        if group:
-            if group in collapse_seen:
-                return True, False
-            collapse_seen.add(group)
-            return False, True
-        return False, False
-
-    def is_collapse_skip(url):
-        """キュー追加時の静的まとめチェック（既にまとめ済みグループはスキップ）"""
-        path = urlparse(url).path
-        for d in collapse_dirs:
-            if path.startswith(d) and path.rstrip('/') != d.rstrip('/'):
-                if f'manual:{d}' in collapse_seen:
-                    return True
-        if wp_auto_detect:
-            m = re.search(r'/\d{4}/\d{2}/', path)
-            if m:
-                prefix = path[:m.start()] + '/' if m.start() > 0 else '/'
-                if f'wp:{prefix}' in collapse_seen:
-                    return True
-        return False
-
-    while queue and len(visited) < max_pages:
-        if stop_event.is_set():
-            log_fn('\n⛔ 中断されました')
-            break
-
-        url = queue.popleft()
-        if url in visited:
-            continue
-
-        # フィルタチェック（除外ディレクトリ、ページネーション）
-        if is_filtered_url(url):
-            log_fn(f'[SKIP:フィルタ] {url}')
-            visited.add(url)
-            skip_counts['filter'] += 1
-            continue
-
-        # まとめチェック
-        collapse_skip, is_representative = check_collapse(url)
-        if collapse_skip:
-            log_fn(f'[SKIP:まとめ] {url}')
-            visited.add(url)
-            skip_counts['collapse'] += 1
-            continue
-
-        if rp and not rp.can_fetch('*', url):
-            log_fn(f'[SKIP:robots] {url}')
-            visited.add(url)
-            continue
-
-        visited.add(url)
-        count = len(visited)
-
-        resp, error = fetch_with_retry(session, url, timeout_sec, retry_count, retry_delay_sec, log_fn)
-
-        if resp is None:
-            status = 'TIMEOUT' if error == 'TIMEOUT' else 'ERROR'
-            log_fn(f'[{count:4d}] {status} {url}')
-            results.append({'url': url, 'status': status, 'title': '', 'description': '', 'h1': ''})
-            time.sleep(effective_delay)
-            continue
-
-        final_url = normalize_url(resp.url)
-        # リダイレクト先が処理済みの場合は重複記録を防ぐためスキップ
-        if final_url != url:
-            if final_url in visited:
-                log_fn(f'[{count:4d}] SKIP:リダイレクト先処理済 {url} → {final_url}')
-                time.sleep(effective_delay)
-                continue
-            visited.add(final_url)
-
-        if urlparse(final_url).netloc != base_domain:
-            log_fn(f'[{count:4d}] SKIP:外部リダイレクト {url}')
-            time.sleep(effective_delay)
-            continue
-
-        if resp.status_code != 200:
-            log_fn(f'[{count:4d}] HTTP_{resp.status_code} {url}')
-            results.append({'url': url, 'status': resp.status_code, 'title': '', 'description': '', 'h1': ''})
-            time.sleep(effective_delay)
-            continue
-
-        content_type = resp.headers.get('Content-Type', '')
-        if 'text/html' not in content_type:
-            log_fn(f'[{count:4d}] SKIP:非HTML ({content_type.split(";")[0].strip()}) {url}')
-            time.sleep(effective_delay)
-            continue
-
-        # ヘッダーに文字コード指定がない場合はUTF-8として処理
-        # （requestsのデフォルトフォールバック ISO-8859-1 による文字化けを防ぐ）
-        if resp.encoding is None or resp.encoding.lower() == 'iso-8859-1':
-            resp.encoding = resp.apparent_encoding or 'utf-8'
-        html  = resp.text
-        title = extract_title(html)
-        desc  = extract_description(html)
-        h1s   = extract_h1s(html)
-
-        # まとめ代表ページはメタデータを空にする（ツリー構造の代表として残すだけ）
-        if is_representative:
-            title = ''
-            desc = ''
-            h1s = []
-
-        results.append({
-            'url':         final_url,
-            'status':      200,
-            'title':       title,
-            'description': desc,
-            'h1':          ', '.join(h1s),
-        })
-        if is_representative:
-            log_fn(f'[{count:4d}] OK (まとめ代表) {url}')
-        else:
-            log_fn(f'[{count:4d}] OK {url}')
-
-        new_links = extract_links(html, final_url, base_domain)
-        # JSインクルードファイル（.load()等で読み込まれるヘッダー/フッター）からもリンク抽出
-        new_links |= fetch_js_includes(session, html, final_url, base_domain,
-                                       timeout_sec, effective_delay, js_include_cache, log_fn)
-        for link in sorted(new_links):
-            if link not in visited and link not in queued and not is_filtered_url(link) and not is_collapse_skip(link):
-                queue.append(link)
-                queued.add(link)
-
-        time.sleep(effective_delay)
-
-    # CSV出力
-    # seg0=ルート, seg1=第1階層, ... segN=最深階層（タイトルを最下層セルに配置）
-    max_depth  = max((len(get_path_segments(row['url'])) for row in results), default=0)
-    seg_count  = max_depth + 1  # seg0（ルート用）を含む
-    seg_fields = [f'seg{i}' for i in range(seg_count)]
-    fieldnames = seg_fields + ['url', 'status', 'title', 'description', 'h1']
-
-    with open(output_csv, 'w', newline='', encoding='utf-8-sig') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for row in results:
-            depth    = len(get_path_segments(row['url']))
-            seg_dict = {f'seg{i}': '' for i in range(seg_count)}
-            seg_dict[f'seg{depth}'] = row['title']
-            writer.writerow({**seg_dict, **row})
-
-    log_fn('=' * 60)
-    log_fn(f'✅ クロール完了: {len(results)}ページ')
-    if skip_counts['filter'] > 0:
-        log_fn(f'   フィルタでスキップ: {skip_counts["filter"]}件')
-    if skip_counts['collapse'] > 0:
-        log_fn(f'   まとめでスキップ: {skip_counts["collapse"]}件')
-    log_fn(f'   パス最大深度: {max_depth}階層 → seg0〜seg{max_depth} 列')
-    log_fn(f'   保存先: {output_csv}')
-    log_fn(f'   ログ: {log_path}')
-    return output_csv
+from crawl_engine import check_config, run_crawler
+from crawler_common import get_app_dir, open_path, parse_dir_list
 
 
 # ========================================
@@ -332,6 +35,7 @@ class CrawlerApp(tk.Tk):
 
         self._build_ui()
         self._load_settings()
+        self.protocol('WM_DELETE_WINDOW', self._on_close)
 
     # ---------- 設定の保存・復元 ----------
     def _load_settings(self):
@@ -353,8 +57,8 @@ class CrawlerApp(tk.Tk):
                 self.txt_exclude.insert('1.0', s['exclude_dirs'])
             if s.get('collapse_dirs'):
                 self.txt_collapse.insert('1.0', s['collapse_dirs'])
-        except (FileNotFoundError, json.JSONDecodeError, KeyError):
-            pass
+        except Exception:
+            pass  # 初回起動でファイルがない、または壊れている場合は既定値のまま
 
     def _save_settings(self, config):
         """現在の設定を保存"""
@@ -502,39 +206,28 @@ class CrawlerApp(tk.Tk):
 
     # ---------- クロール開始 ----------
     def _start(self):
-        url = self.var_url.get().strip()
-        if not url.startswith(('http://', 'https://')):
-            messagebox.showerror('入力エラー', 'URLは http:// または https:// で始めてください')
+        try:
+            config = {
+                'start_url':       self.var_url.get().strip(),
+                'output_csv':      self.var_csv.get().strip(),
+                'max_pages':       self.var_max.get(),
+                'delay_sec':       self.var_delay.get(),
+                'timeout_sec':     self.var_timeout.get(),
+                'retry_count':     self.var_retry.get(),
+                'retry_delay_sec': self.var_retry_delay.get(),
+                'respect_robots':  self.var_robots.get(),
+                'exclude_dirs':    parse_dir_list(self.txt_exclude.get('1.0', 'end')),
+                'collapse_dirs':   parse_dir_list(self.txt_collapse.get('1.0', 'end')),
+                'wp_auto_detect':  self.var_wp_auto.get(),
+                'skip_pagination': self.var_skip_page.get(),
+            }
+        except tk.TclError:
+            messagebox.showerror('入力エラー', '数値の項目が空欄か、数値以外になっています')
             return
-
-        csv_path = self.var_csv.get().strip()
-        if not csv_path:
-            messagebox.showerror('入力エラー', 'CSVの保存先を指定してください')
+        error = check_config(config)
+        if error:
+            messagebox.showerror('入力エラー', error)
             return
-
-        # フィルタ設定: テキストエリアからパスリストを取得
-        exclude_text = self.txt_exclude.get('1.0', 'end').strip()
-        exclude_dirs = [line.strip() for line in exclude_text.splitlines() if line.strip()]
-        exclude_dirs = [d if d.endswith('/') else d + '/' for d in exclude_dirs]
-
-        collapse_text = self.txt_collapse.get('1.0', 'end').strip()
-        collapse_dirs = [line.strip() for line in collapse_text.splitlines() if line.strip()]
-        collapse_dirs = [d if d.endswith('/') else d + '/' for d in collapse_dirs]
-
-        config = {
-            'start_url':       url,
-            'output_csv':      csv_path,
-            'max_pages':       self.var_max.get(),
-            'delay_sec':       self.var_delay.get(),
-            'timeout_sec':     self.var_timeout.get(),
-            'retry_count':     self.var_retry.get(),
-            'retry_delay_sec': self.var_retry_delay.get(),
-            'respect_robots':  self.var_robots.get(),
-            'exclude_dirs':    exclude_dirs,
-            'collapse_dirs':   collapse_dirs,
-            'wp_auto_detect':  self.var_wp_auto.get(),
-            'skip_pagination': self.var_skip_page.get(),
-        }
 
         self._save_settings(config)
 
@@ -560,6 +253,14 @@ class CrawlerApp(tk.Tk):
     def _stop(self):
         self._stop_event.set()
         self.btn_stop.config(state='disabled')
+
+    def _on_close(self):
+        if self._crawl_thread and self._crawl_thread.is_alive():
+            if not messagebox.askyesno(
+                    '確認', 'クロールの実行中です。閉じると結果は保存されません。\n'
+                    '結果を残す場合は「中断」を押してください。\n\n閉じますか？'):
+                return
+        self.destroy()
 
     # ---------- 完了コールバック ----------
     def _on_done(self, csv_path):

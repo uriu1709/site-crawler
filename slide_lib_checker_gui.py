@@ -7,221 +7,14 @@
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext, messagebox
 import threading
-import requests
-import csv
 import json
 import sys
-import time
 import os
 import traceback
-from urllib.parse import urlparse
-from collections import deque
 
-from crawler_common import (
-    get_app_dir,
-    setup_run_logging,
-    normalize_url,
-    _SSLAdapter,
-    load_robots,
-    extract_title,
-    extract_links,
-    fetch_with_retry,
-    open_path,
-)
-from slide_libs import detect_slide_libs
+from crawl_engine import check_config, run_checker
+from crawler_common import get_app_dir, open_path, parse_dir_list
 
-
-# ========================================
-# チェッカー本体
-# ========================================
-def run_checker(config, log_fn, done_fn, stop_event):
-    """チェッカーのGUIエントリ。ログ設定・例外処理・後始末を担い、本体は _check に委譲する。
-
-    ログ初期化（logs/ 作成・ログファイル open）自体の失敗も try 内で捕捉し、
-    例外時もログファイルを確実に閉じ done_fn を必ず呼んでGUIのボタン状態を復帰させる。
-    """
-    log_file = None
-    result_csv = None
-    try:
-        log_fn, log_file, log_path = setup_run_logging('slidecheck', log_fn)
-        result_csv = _check(config, log_fn, log_path, stop_event)
-    except PermissionError as e:
-        log_fn('=' * 60)
-        log_fn('❌ CSVファイルに書き込めません。ファイルが他のプログラム（Excel等）で開かれている可能性があります:')
-        log_fn(f'  {e}')
-    except Exception:
-        log_fn('=' * 60)
-        log_fn('❌ 予期しないエラーで中断しました:')
-        for line in traceback.format_exc().rstrip().splitlines():
-            log_fn('  ' + line)
-    finally:
-        if log_file is not None:
-            log_file.close()
-        done_fn(result_csv)
-
-
-def _check(config, log_fn, log_path, stop_event):
-    """
-    チェッカー本体。別スレッドで実行。出力CSVのパスを返す。
-    config: dict, log_fn: ログコールバック, log_path: ログファイルパス, stop_event: threading.Event
-    """
-    start_url       = normalize_url(config['start_url'])
-    output_csv      = config['output_csv']
-    max_pages       = config['max_pages']
-    delay_sec       = config['delay_sec']
-    timeout_sec     = config['timeout_sec']
-    retry_count     = config['retry_count']
-    retry_delay_sec = config['retry_delay_sec']
-    respect_robots  = config['respect_robots']
-    exclude_dirs    = config.get('exclude_dirs', [])
-
-    parsed      = urlparse(start_url)
-    base_domain = parsed.netloc
-    base_url    = f'{parsed.scheme}://{parsed.netloc}'
-
-    log_fn(f'チェック開始: {start_url}')
-    log_fn(f'ドメイン: {base_domain} / 最大ページ数: {max_pages}')
-    if exclude_dirs:
-        log_fn(f'除外ディレクトリ: {", ".join(exclude_dirs)}')
-    log_fn('-' * 60)
-
-    def is_filtered_url(url):
-        path = urlparse(url).path
-        return any(path.startswith(d) for d in exclude_dirs)
-
-    # 注意: 同時接続は意図的に1本に制限している。
-    session = requests.Session()
-    session.headers.update({'User-Agent': 'SiteCrawlerBot/1.0 (+https://github.com/uriu1709/site-crawler)'})
-    session.mount('https://', _SSLAdapter())
-
-    rp = load_robots(session, base_url, timeout_sec, log_fn) if respect_robots else None
-
-    effective_delay = delay_sec
-    if rp:
-        try:
-            crawl_delay = rp.crawl_delay('*')
-            if crawl_delay and float(crawl_delay) > delay_sec:
-                effective_delay = float(crawl_delay)
-                log_fn(f'robots.txt の Crawl-delay={crawl_delay}秒を採用')
-        except Exception:
-            pass
-
-    visited      = set()
-    queue        = deque([start_url])
-    queued       = {start_url}
-    version_cache = {}   # JS/CSS ファイルのバージョンキャッシュ（URL → バージョン文字列）
-    results      = []    # list of dict: url, title, library, version, status, load_url
-    fetch_count  = 0     # リダイレクト元を除いた実フェッチ数（ページ番号・上限管理に使用）
-
-    while queue and fetch_count < max_pages:
-        if stop_event.is_set():
-            log_fn('\n⛔ 中断されました')
-            break
-
-        url = queue.popleft()
-        if url in visited:
-            continue
-
-        if is_filtered_url(url):
-            visited.add(url)
-            log_fn(f'[SKIP:フィルタ] {url}')
-            continue
-
-        if rp and not rp.can_fetch('*', url):
-            log_fn(f'[SKIP:robots] {url}')
-            visited.add(url)
-            continue
-
-        visited.add(url)
-
-        resp, error = fetch_with_retry(session, url, timeout_sec, retry_count, retry_delay_sec, log_fn)
-
-        if resp is None:
-            fetch_count += 1
-            log_fn(f'[{fetch_count:4d}] {"TIMEOUT" if error == "TIMEOUT" else "ERROR"} {url}')
-            time.sleep(effective_delay)
-            continue
-
-        final_url = normalize_url(resp.url)
-        if final_url != url:
-            if final_url in visited:
-                # リダイレクト先が処理済み → カウントせずスキップ
-                log_fn(f'       SKIP:リダイレクト先処理済 {url} → {final_url}')
-                time.sleep(effective_delay)
-                continue
-            visited.add(final_url)
-
-        # リダイレクト元はカウントせず、ここで初めてカウント
-        fetch_count += 1
-        count = fetch_count
-
-        if urlparse(final_url).netloc != base_domain:
-            log_fn(f'[{count:4d}] SKIP:外部リダイレクト {url}')
-            time.sleep(effective_delay)
-            continue
-
-        if resp.status_code != 200:
-            log_fn(f'[{count:4d}] HTTP_{resp.status_code} {url}')
-            time.sleep(effective_delay)
-            continue
-
-        content_type = resp.headers.get('Content-Type', '')
-        if 'text/html' not in content_type:
-            log_fn(f'[{count:4d}] SKIP:非HTML {url}')
-            time.sleep(effective_delay)
-            continue
-
-        if resp.encoding is None or resp.encoding.lower() == 'iso-8859-1':
-            resp.encoding = resp.apparent_encoding or 'utf-8'
-        html  = resp.text
-        title = extract_title(html)
-
-        # ライブラリ検出
-        detected = detect_slide_libs(html, final_url, session, timeout_sec, version_cache)
-        if detected:
-            for d in detected:
-                ver_str = d['version'] or '不明'
-                log_fn(f'[{count:4d}] ✅ {d["name"]} v{ver_str} [{d["status"]}] {final_url}')
-                results.append({
-                    'url':      final_url,
-                    'title':    title,
-                    'library':  d['name'],
-                    'version':  d['version'],
-                    'status':   d['status'],
-                    'load_url': d['load_url'],
-                })
-        else:
-            log_fn(f'[{count:4d}] — {final_url}')
-
-        # リンク抽出・キュー追加
-        new_links = extract_links(html, final_url, base_domain)
-        for link in sorted(new_links):
-            if link not in visited and link not in queued and not is_filtered_url(link):
-                queue.append(link)
-                queued.add(link)
-
-        time.sleep(effective_delay)
-
-    # CSV 出力
-    fieldnames = ['url', 'title', 'library', 'version', 'status', 'load_url']
-    with open(output_csv, 'w', newline='', encoding='utf-8-sig') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(results)
-
-    log_fn('=' * 60)
-    log_fn(f'✅ チェック完了: {fetch_count}ページ確認')
-    if results:
-        lib_counts = {}
-        for r in results:
-            lib_counts[r['library']] = lib_counts.get(r['library'], 0) + 1
-        for lib, cnt in sorted(lib_counts.items()):
-            log_fn(f'   {lib}: {cnt}ページで検出')
-    else:
-        log_fn('   スライドライブラリ: 検出なし')
-    log_fn(f'   保存先: {output_csv}')
-    log_fn(f'   ログ: {log_path}')
-    return output_csv
 
 # ========================================
 # GUI アプリ
@@ -241,6 +34,7 @@ class CheckerApp(tk.Tk):
 
         self._build_ui()
         self._load_settings()
+        self.protocol('WM_DELETE_WINDOW', self._on_close)
 
     def _load_settings(self):
         try:
@@ -255,8 +49,8 @@ class CheckerApp(tk.Tk):
             if 'retry_delay_sec'in s:  self.var_retry_delay.set(s['retry_delay_sec'])
             if 'respect_robots' in s:  self.var_robots.set(s['respect_robots'])
             if s.get('exclude_dirs'):  self.txt_exclude.insert('1.0', s['exclude_dirs'])
-        except (FileNotFoundError, json.JSONDecodeError, KeyError):
-            pass
+        except Exception:
+            pass  # 初回起動でファイルがない、または壊れている場合は既定値のまま
 
     def _save_settings(self, config):
         s = {k: config[k] for k in config}
@@ -353,30 +147,26 @@ class CheckerApp(tk.Tk):
         self.after(0, _write)
 
     def _start(self):
-        url = self.var_url.get().strip()
-        if not url.startswith(('http://', 'https://')):
-            messagebox.showerror('入力エラー', 'URLは http:// または https:// で始めてください')
+        try:
+            config = {
+                'start_url':       self.var_url.get().strip(),
+                'output_csv':      self.var_csv.get().strip(),
+                'max_pages':       self.var_max.get(),
+                'delay_sec':       self.var_delay.get(),
+                'timeout_sec':     self.var_timeout.get(),
+                'retry_count':     self.var_retry.get(),
+                'retry_delay_sec': self.var_retry_delay.get(),
+                'respect_robots':  self.var_robots.get(),
+                'exclude_dirs':    parse_dir_list(self.txt_exclude.get('1.0', 'end')),
+            }
+        except tk.TclError:
+            messagebox.showerror('入力エラー', '数値の項目が空欄か、数値以外になっています')
             return
-        csv_path = self.var_csv.get().strip()
-        if not csv_path:
-            messagebox.showerror('入力エラー', 'CSVの保存先を指定してください')
+        error = check_config(config)
+        if error:
+            messagebox.showerror('入力エラー', error)
             return
 
-        exclude_text = self.txt_exclude.get('1.0', 'end').strip()
-        exclude_dirs = [line.strip() for line in exclude_text.splitlines() if line.strip()]
-        exclude_dirs = [d if d.endswith('/') else d + '/' for d in exclude_dirs]
-
-        config = {
-            'start_url':       url,
-            'output_csv':      csv_path,
-            'max_pages':       self.var_max.get(),
-            'delay_sec':       self.var_delay.get(),
-            'timeout_sec':     self.var_timeout.get(),
-            'retry_count':     self.var_retry.get(),
-            'retry_delay_sec': self.var_retry_delay.get(),
-            'respect_robots':  self.var_robots.get(),
-            'exclude_dirs':    exclude_dirs,
-        }
         self._save_settings(config)
         self._stop_event.clear()
         self.btn_start.config(state='disabled')
@@ -398,6 +188,14 @@ class CheckerApp(tk.Tk):
     def _stop(self):
         self._stop_event.set()
         self.btn_stop.config(state='disabled')
+
+    def _on_close(self):
+        if self._check_thread and self._check_thread.is_alive():
+            if not messagebox.askyesno(
+                    '確認', 'チェックの実行中です。閉じると結果は保存されません。\n'
+                    '結果を残す場合は「中断」を押してください。\n\n閉じますか？'):
+                return
+        self.destroy()
 
     def _on_done(self, csv_path):
         # csv_path が None ならエラー終了。開始ボタンは復帰させるが「CSVを開く」は無効のまま。
