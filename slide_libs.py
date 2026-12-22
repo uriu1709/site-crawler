@@ -10,6 +10,8 @@ slide_libs.py
 import re
 from urllib.parse import urljoin
 
+from crawler_common import iter_elements, iter_tags
+
 # ========================================
 # 検出対象ライブラリ定義
 #   load_re : <script src> / <link href> に含まれるパターン（読み込み検出）
@@ -23,70 +25,70 @@ SLIDE_LIBS = [
         'load_re': re.compile(r'swiper', re.I),
         'init_re': re.compile(r'new\s+Swiper\s*\(', re.I),
         'html_re': re.compile(r'class=["\'][^"\']*swiper-(?:container|wrapper|slide)\b', re.I),
-        'ver_re':  re.compile(r'swiper[@/.\-]v?(\d+\.\d+[\.\d]*)', re.I),
+        'ver_re':  re.compile(r'swiper[@/.\-]v?(\d+(?:\.\d+)+)', re.I),
     },
     {
         'name':    'Slick',
         'load_re': re.compile(r'slick(?:\.min)?\.(?:js|css)|jquery\.slick', re.I),
         'init_re': re.compile(r'\.slick\s*\(', re.I),
         'html_re': re.compile(r'class=["\'][^"\']*slick-(?:slider|list|track)\b', re.I),
-        'ver_re':  re.compile(r'slick[@/.\-]v?(\d+\.\d+[\.\d]*)', re.I),
+        'ver_re':  re.compile(r'slick(?:-carousel)?[@/.\-]v?(\d+(?:\.\d+)+)', re.I),
     },
     {
         'name':    'Owl Carousel',
         'load_re': re.compile(r'owl\.carousel', re.I),
         'init_re': re.compile(r'\.owlCarousel\s*\(', re.I),
         'html_re': re.compile(r'class=["\'][^"\']*owl-(?:carousel|stage|item)\b', re.I),
-        'ver_re':  re.compile(r'owl[.\-]carousel[@/.\-]v?(\d+\.\d+[\.\d]*)', re.I),
+        'ver_re':  re.compile(r'owl[.\-]?carousel2?[@/.\-]v?(\d+(?:\.\d+)+)', re.I),
     },
     {
         'name':    'Splide',
         'load_re': re.compile(r'splide', re.I),
         'init_re': re.compile(r'new\s+Splide\s*\(', re.I),
         'html_re': re.compile(r'class=["\'][^"\']*\bsplide\b', re.I),
-        'ver_re':  re.compile(r'splide[@/.\-]v?(\d+\.\d+[\.\d]*)', re.I),
+        'ver_re':  re.compile(r'splide[@/.\-]v?(\d+(?:\.\d+)+)', re.I),
     },
     {
         'name':    'Glide.js',
         'load_re': re.compile(r'glidejs|glide(?:\.min)?\.js|glide@\d', re.I),
         'init_re': re.compile(r'new\s+Glide\s*\(', re.I),
         'html_re': re.compile(r'class=["\'][^"\']*\bglide\b', re.I),
-        'ver_re':  re.compile(r'glide[@/.\-]v?(\d+\.\d+[\.\d]*)', re.I),
+        'ver_re':  re.compile(r'glide(?:\.js)?[@/.\-]v?(\d+(?:\.\d+)+)', re.I),
     },
     {
         'name':    'bxSlider',
         'load_re': re.compile(r'bxslider', re.I),
         'init_re': re.compile(r'\.bxSlider\s*\(', re.I),
         'html_re': re.compile(r'class=["\'][^"\']*bx-(?:wrapper|viewport|pager)\b', re.I),
-        'ver_re':  re.compile(r'bxslider[@/.\-]v?(\d+\.\d+[\.\d]*)', re.I),
+        'ver_re':  re.compile(r'bxslider[@/.\-]v?(\d+(?:\.\d+)+)', re.I),
     },
     {
         'name':    'Flickity',
         'load_re': re.compile(r'flickity', re.I),
         'init_re': re.compile(r'new\s+Flickity\s*\(|\.flickity\s*\(', re.I),
         'html_re': re.compile(r'class=["\'][^"\']*flickity-(?:viewport|slider)\b', re.I),
-        'ver_re':  re.compile(r'flickity[@/.\-]v?(\d+\.\d+[\.\d]*)', re.I),
+        'ver_re':  re.compile(r'flickity[@/.\-]v?(\d+(?:\.\d+)+)', re.I),
     },
     {
         'name':    'Tiny Slider',
         'load_re': re.compile(r'tiny-?slider', re.I),
         'init_re': re.compile(r'\btns\s*\(\s*\{', re.I),
         'html_re': re.compile(r'class=["\'][^"\']*tns-(?:outer|inner|slider)\b', re.I),
-        'ver_re':  re.compile(r'tiny-?slider[@/.\-]v?(\d+\.\d+[\.\d]*)', re.I),
+        'ver_re':  re.compile(r'tiny-?slider[@/.\-]v?(\d+(?:\.\d+)+)', re.I),
     },
     {
         'name':    'lightSlider',
         'load_re': re.compile(r'lightslider', re.I),
         'init_re': re.compile(r'\.lightSlider\s*\(', re.I),
         'html_re': re.compile(r'class=["\'][^"\']*lS(?:Slide|slider)\b', re.I),
-        'ver_re':  re.compile(r'lightslider[@/.\-]v?(\d+\.\d+[\.\d]*)', re.I),
+        'ver_re':  re.compile(r'lightslider[@/.\-]v?(\d+(?:\.\d+)+)', re.I),
     },
     {
         'name':    'Keen Slider',
         'load_re': re.compile(r'keen-slider', re.I),
         'init_re': re.compile(r'new\s+KeenSlider\s*\(', re.I),
         'html_re': re.compile(r'class=["\'][^"\']*\bkeen-slider\b', re.I),
-        'ver_re':  re.compile(r'keen-slider[@/.\-]v?(\d+\.\d+[\.\d]*)', re.I),
+        'ver_re':  re.compile(r'keen-slider[@/.\-]v?(\d+(?:\.\d+)+)', re.I),
     },
 ]
 
@@ -96,8 +98,8 @@ SLIDE_LIBS = [
 # re.DOTALL により複数行バナーコメント（各行頭に * があるもの）でも
 # "Owl Carousel" 等スペース入りライブラリ名のバージョンを抽出できる。
 VERSION_IN_CONTENT_RE = re.compile(
-    r'(?:version|VERSION)\s*[:=]\s*["\']v?(\d+\.\d+[.\d]*)["\']'
-    r'|/\*!?\s*(?:(?!\*/).)*?\s+v?(\d+\.\d+[.\d]*)',
+    r'(?:version|VERSION)\s*[:=]\s*["\']v?(\d+(?:\.\d+)+)["\']'
+    r'|/\*!?\s*(?:(?!\*/).)*?\s+v?(\d+(?:\.\d+)+)',
     re.I | re.DOTALL,
 )
 
@@ -138,36 +140,41 @@ def detect_slide_libs(html, page_url, session, timeout_sec, version_cache):
         status   : '使用中' | '初期化のみ（HTML構造なし）' | '読み込みのみ'
         load_url : 検出した script src / link href の URL
     """
-    # <script src> と <link href> を収集（絶対URLに変換）。
-    # クォート種別（" / '）を区別しつつ、HTML5 のクォートなし属性値にも対応する。
-    raw_urls = []
-    for g1, g2, g3 in re.findall(r'<script[^>]+src\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^>\s]+))', html, re.I):
-        raw_urls.append(g1 or g2 or g3)
-    for g1, g2, g3 in re.findall(r'<link[^>]+href\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^>\s]+))', html, re.I):
-        raw_urls.append(g1 or g2 or g3)
-    # 属性値の前後空白を除去してから絶対URL化する（urljoin の不正生成や
-    # 検出正規表現のマッチ失敗を防ぐ）
-    load_urls = [urljoin(page_url, u.strip()) for u in raw_urls if u.strip()]
+    # <script src> と <link href> を収集（絶対URLに変換）
+    raw_urls = [a.get('src') for a in iter_tags(html, 'script')]
+    raw_urls += [a.get('href') for a in iter_tags(html, 'link')]
+    load_urls = []
+    for u in filter(None, raw_urls):
+        try:
+            load_urls.append(urljoin(page_url, u))
+        except ValueError:
+            pass  # 壊れたURL
 
     # インライン <script> の内容を結合（src 属性のないものだけ）
-    # \s+src\s*= で実際の src 属性のみを除外条件にする（id="src-..." 等の
-    # 単語 src を含む他属性での誤除外を防ぐ）。
     inline_js = '\n'.join(
-        re.findall(r'<script(?![^>]*\s+src\s*=)[^>]*>(.*?)</script>', html, re.I | re.DOTALL)
-    )
+        inner for tag, inner in iter_elements(html, 'script')
+        if not any('src' in attrs for attrs in iter_tags(tag, 'script')))
 
     results = []
     for lib in SLIDE_LIBS:
-        # 読み込みチェック
-        matched_url = next((u for u in load_urls if lib['load_re'].search(u)), None)
-        if not matched_url:
+        # 読み込みチェック（本体のほか swiper-init.js 等の自作ファイルも該当しうる）
+        matched = [u for u in load_urls if lib['load_re'].search(u)]
+        if not matched:
             continue
 
-        # バージョン抽出: まず URL から、なければファイルをフェッチ
-        m = lib['ver_re'].search(matched_url)
-        version = m.group(1) if m else ''
-        if not version:
-            version = fetch_lib_version(matched_url, session, timeout_sec, version_cache)
+        # バージョン抽出: まず全候補のURLから、なければファイルを順に取得して探す
+        matched_url, version = matched[0], ''
+        for u in matched:
+            m = lib['ver_re'].search(u)
+            if m:
+                matched_url, version = u, m.group(1)
+                break
+        else:
+            for u in matched:
+                version = fetch_lib_version(u, session, timeout_sec, version_cache)
+                if version:
+                    matched_url = u
+                    break
 
         # 使用チェック（二段階）
         has_init = bool(lib['init_re'].search(inline_js))
